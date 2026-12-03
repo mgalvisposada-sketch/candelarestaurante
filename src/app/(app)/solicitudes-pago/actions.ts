@@ -638,6 +638,150 @@ export async function payPaymentRequestAction(
   return { ok: true, id: requestId };
 }
 
+/**
+ * Paga/abona varias solicitudes con un solo monto.
+ * Aplica del más viejo al más nuevo (requested_at ASC) hasta agotar el valor.
+ */
+export async function payPaymentRequestGroupAction(
+  requestIds: string[],
+  formData: FormData,
+): Promise<
+  ActionResult & {
+    paidRequests?: number;
+    appliedAmount?: number;
+  }
+> {
+  const ctx = await getOrgContext();
+  if (!ctx?.organization) return { ok: false, error: "Sin organización" };
+  if (!ctxCanAccess(ctx, "solicitudes-pago.pagar")) {
+    return { ok: false, error: "Sin permiso para ejecutar pagos" };
+  }
+
+  const ids = [...new Set(requestIds.map((id) => String(id || "").trim()).filter(Boolean))];
+  if (ids.length === 0) {
+    return { ok: false, error: "No hay solicitudes para pagar" };
+  }
+
+  const supabase = await createClient();
+  const orgId = ctx.organization.id;
+
+  const { data: rows, error } = await supabase
+    .from("payment_requests")
+    .select("id, amount, paid_amount, status, requested_at, due_date")
+    .eq("organization_id", orgId)
+    .in("id", ids)
+    .is("deleted_at", null);
+
+  if (error) return { ok: false, error: error.message };
+
+  const payable = (rows ?? [])
+    .filter((r) => r.status === "EN_COLA_PAGO" || r.status === "APROBADA")
+    .map((r) => ({
+      id: r.id as string,
+      remaining: Math.max(
+        0,
+        Number(r.amount || 0) - Number(r.paid_amount || 0),
+      ),
+      requested_at: String(r.requested_at ?? ""),
+      due_date: (r.due_date as string | null) ?? null,
+    }))
+    .filter((r) => r.remaining > 0.009)
+    .sort((a, b) => {
+      const byReq = a.requested_at.localeCompare(b.requested_at);
+      if (byReq !== 0) return byReq;
+      const aDue = a.due_date ?? "9999-99-99";
+      const bDue = b.due_date ?? "9999-99-99";
+      if (aDue !== bDue) return aDue.localeCompare(bDue);
+      return a.id.localeCompare(b.id);
+    });
+
+  if (payable.length === 0) {
+    return { ok: false, error: "No hay saldos pendientes en este grupo" };
+  }
+
+  const groupRemaining = payable.reduce((s, r) => s + r.remaining, 0);
+  const payTotal =
+    parseMoney(String(formData.get("amount") ?? ""), groupRemaining) ??
+    groupRemaining;
+  if (payTotal <= 0) {
+    return { ok: false, error: "Indique un monto a pagar" };
+  }
+  if (payTotal - groupRemaining > 0.009) {
+    return {
+      ok: false,
+      error: `El monto (${formatCOP(payTotal)}) supera el saldo del grupo (${formatCOP(groupRemaining)}).`,
+    };
+  }
+
+  const allocations: { id: string; amount: number }[] = [];
+  let left = payTotal;
+  for (const row of payable) {
+    if (left <= 0.009) break;
+    const amount = Math.min(row.remaining, left);
+    if (amount <= 0.009) continue;
+    allocations.push({ id: row.id, amount });
+    left -= amount;
+  }
+
+  if (allocations.length === 0) {
+    return { ok: false, error: "No se pudo repartir el monto" };
+  }
+
+  const proofFile = formData.get("payment_proof");
+  let applied = 0;
+  let paidCount = 0;
+
+  for (let i = 0; i < allocations.length; i++) {
+    const alloc = allocations[i]!;
+    const fd = new FormData();
+    fd.set(
+      "payment_date",
+      String(formData.get("payment_date") || todayInBogota()),
+    );
+    fd.set("bank_account_id", String(formData.get("bank_account_id") || ""));
+    fd.set("amount", String(alloc.amount));
+    fd.set(
+      "payment_reference",
+      String(formData.get("payment_reference") || ""),
+    );
+    fd.set(
+      "notes",
+      [
+        String(formData.get("notes") || "").trim(),
+        ids.length > 1
+          ? `Pago grupal FIFO ${i + 1}/${allocations.length}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    );
+    if (i === 0 && proofFile instanceof File && proofFile.size > 0) {
+      fd.set("payment_proof", proofFile);
+    }
+
+    const result = await payPaymentRequestAction(alloc.id, fd);
+    if (!result.ok) {
+      if (applied > 0.009) {
+        return {
+          ok: false,
+          error: `Se aplicaron ${formatCOP(applied)} en ${paidCount} solicitud(es) y falló el siguiente tramo: ${result.error ?? "Error"}`,
+          paidRequests: paidCount,
+          appliedAmount: applied,
+        };
+      }
+      return { ok: false, error: result.error ?? "Error al pagar el grupo" };
+    }
+    applied += alloc.amount;
+    paidCount += 1;
+  }
+
+  return {
+    ok: true,
+    paidRequests: paidCount,
+    appliedAmount: applied,
+  };
+}
+
 async function unlockPurchaseItemsFromPaymentRequest(
   supabase: Awaited<ReturnType<typeof createClient>>,
   orgId: string,

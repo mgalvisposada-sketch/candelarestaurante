@@ -6,6 +6,7 @@ import {
   approvePaymentRequestAction,
   correctPurchaseInvoicePaymentRequestAction,
   payPaymentRequestAction,
+  payPaymentRequestGroupAction,
   rejectPaymentRequestAction,
   softDeletePaymentRequestAction,
 } from "./actions";
@@ -474,6 +475,287 @@ function PayForm({
   );
 }
 
+function sortOldestFirst(items: PaymentRequestRow[]) {
+  return [...items].sort((a, b) => {
+    const byReq = a.requested_at.localeCompare(b.requested_at);
+    if (byReq !== 0) return byReq;
+    const aDue = a.due_date ?? "9999-99-99";
+    const bDue = b.due_date ?? "9999-99-99";
+    if (aDue !== bDue) return aDue.localeCompare(bDue);
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function allocateGroupPaymentFifo(
+  items: PaymentRequestRow[],
+  amount: number,
+): { request: PaymentRequestRow; amount: number; closes: boolean }[] {
+  let left = amount;
+  const out: { request: PaymentRequestRow; amount: number; closes: boolean }[] =
+    [];
+  for (const request of sortOldestFirst(items)) {
+    if (left <= 0.009) break;
+    const remaining = remainingForRequest(request);
+    if (remaining <= 0.009) continue;
+    const apply = Math.min(remaining, left);
+    out.push({
+      request,
+      amount: apply,
+      closes: apply >= remaining - 0.009,
+    });
+    left -= apply;
+  }
+  return out;
+}
+
+function GroupPayForm({
+  requests,
+  bankAccounts: initialBankAccounts,
+  payeeName,
+}: {
+  requests: PaymentRequestRow[];
+  bankAccounts: BankAccountOption[];
+  payeeName: string;
+}) {
+  const [error, setError] = useState<string | null>(null);
+  const [pending, startTransition] = useTransition();
+  const [bankAccounts, setBankAccounts] = useState(initialBankAccounts);
+  const payable = requests.filter(
+    (r) =>
+      (r.status === "EN_COLA_PAGO" || r.status === "APROBADA") &&
+      remainingForRequest(r) > 0.009,
+  );
+  const groupRemaining = payable.reduce(
+    (acc, r) => acc + remainingForRequest(r),
+    0,
+  );
+  const defaultPrimary =
+    bankAccounts.find((a) => !a.is_cash_float && a.account_kind === "BANCO")
+      ?.id ??
+    bankAccounts.find((a) => !a.is_cash_float)?.id ??
+    bankAccounts[0]?.id ??
+    "";
+  const [primaryId, setPrimaryId] = useState(defaultPrimary);
+  const [amount, setAmount] = useState(
+    groupRemaining > 0 ? toMoneyString(groupRemaining) : "",
+  );
+  const payNow = Number(String(amount).replace(/,/g, "")) || 0;
+  const overRemaining = payNow - groupRemaining > 0.009;
+  const isAbono = payNow > 0 && payNow < groupRemaining - 0.009;
+  const allocations =
+    payNow > 0 && !overRemaining
+      ? allocateGroupPaymentFifo(payable, payNow)
+      : [];
+
+  if (payable.length === 0 || groupRemaining <= 0.009) {
+    return (
+      <p className="px-4 py-3 text-sm text-[var(--muted)]">
+        No hay saldo pendiente en este grupo.
+      </p>
+    );
+  }
+
+  return (
+    <form
+      className="grid gap-3 border-t border-[var(--line)] bg-[var(--surface-muted)]/50 px-4 py-4 text-[var(--ink)] md:grid-cols-12"
+      onClick={(e) => e.stopPropagation()}
+      action={(fd) => {
+        setError(null);
+        startTransition(async () => {
+          const r = await payPaymentRequestGroupAction(
+            payable.map((p) => p.id),
+            fd,
+          );
+          if (!r.ok) setError(r.error ?? "Error");
+          else notifyPendingActionsChanged();
+        });
+      }}
+    >
+      <div className="md:col-span-12 space-y-1">
+        <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--muted)]">
+          Pagar / abonar a {payeeName}
+        </p>
+        <p className="text-sm text-[var(--muted)]">
+          Saldo del grupo {formatCOP(groupRemaining)} · si paga menos, se aplica
+          del más viejo al más nuevo
+        </p>
+      </div>
+
+      <QuickCreateSelect
+        className="md:col-span-5"
+        name="bank_account_id"
+        label="Cuenta"
+        required
+        value={primaryId}
+        onChange={setPrimaryId}
+        options={bankAccounts.map((a) => ({
+          id: a.id,
+          label: accountOptionLabel(a),
+        }))}
+        placeholder="Seleccione…"
+        createLabel="Nueva cuenta"
+        createTitle="Alta rápida de cuenta"
+        onCreate={async (fd) => {
+          const r = await quickCreateBankAccountAction(fd);
+          if (!r.ok || !r.id) {
+            return { ok: false, error: r.error ?? "No se pudo crear" };
+          }
+          const label = r.name ?? String(fd.get("bank_name") ?? "Cuenta");
+          const kind = String(fd.get("account_kind") ?? "BANCO") as
+            | "BANCO"
+            | "CAJA"
+            | "PASARELA"
+            | "OTRO";
+          const row: BankAccountOption = {
+            id: r.id,
+            bank_name: label,
+            account_kind: kind,
+            masked_number: null,
+            available_balance: 0,
+            is_cash_float: false,
+            fund_purpose: "EMPRESA",
+          };
+          setBankAccounts((prev) =>
+            prev.some((a) => a.id === r.id) ? prev : [...prev, row],
+          );
+          return { ok: true, id: r.id, label: accountOptionLabel(row) };
+        }}
+      >
+        <QuickCreateField
+          name="bank_name"
+          label="Nombre"
+          required
+          placeholder="Ej. Caja principal"
+        />
+        <QuickCreateSelectField
+          name="account_kind"
+          label="Tipo"
+          required
+          defaultValue="BANCO"
+        >
+          <option value="BANCO">Banco</option>
+          <option value="CAJA">Caja</option>
+          <option value="PASARELA">Pasarela</option>
+          <option value="OTRO">Otro</option>
+        </QuickCreateSelectField>
+      </QuickCreateSelect>
+
+      <label className="block text-sm md:col-span-3">
+        <span className="mb-1 block text-[var(--muted)]">Fecha</span>
+        <input
+          type="date"
+          name="payment_date"
+          defaultValue={todayInBogota()}
+          required
+          className={inputClass}
+        />
+      </label>
+
+      <label className="block text-sm md:col-span-4">
+        <span className="mb-1 block text-[var(--muted)]">
+          Monto a pagar / abonar
+        </span>
+        <input
+          name="amount"
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+          className={inputClass}
+          inputMode="decimal"
+        />
+      </label>
+
+      <label className="block text-sm md:col-span-5">
+        <span className="mb-1 block text-[var(--muted)]">Referencia</span>
+        <input
+          name="payment_reference"
+          placeholder="Nº transferencia"
+          className={inputClass}
+        />
+      </label>
+      <label className="block text-sm md:col-span-3">
+        <span className="mb-1 block text-[var(--muted)]">
+          Comprobante (PDF/img)
+        </span>
+        <input
+          name="payment_proof"
+          type="file"
+          accept="image/*,.pdf,application/pdf"
+          className="w-full text-sm file:mr-2 file:rounded-md file:border-0 file:bg-neutral-100 file:px-2 file:py-1.5"
+        />
+      </label>
+      <div className="flex items-end md:col-span-4">
+        <button
+          type="submit"
+          disabled={
+            pending ||
+            bankAccounts.length === 0 ||
+            payNow <= 0 ||
+            overRemaining ||
+            allocations.length === 0
+          }
+          className="w-full rounded-lg bg-[var(--accent)] px-3 py-2.5 text-sm font-medium text-[var(--on-solid)] disabled:opacity-60"
+        >
+          {pending
+            ? isAbono
+              ? "Aplicando abono…"
+              : "Pagando…"
+            : isAbono
+              ? "Registrar abono grupal"
+              : "Confirmar pago grupal"}
+        </button>
+      </div>
+
+      {overRemaining ? (
+        <p className="md:col-span-12 text-sm text-[var(--danger)]">
+          El monto supera el saldo del grupo ({formatCOP(groupRemaining)}).
+        </p>
+      ) : null}
+
+      {allocations.length > 0 ? (
+        <div className="md:col-span-12 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 py-2.5">
+          <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--muted)]">
+            Cómo se aplica
+          </p>
+          <ul className="mt-2 space-y-1.5 text-sm">
+            {allocations.map((row) => (
+              <li
+                key={row.request.id}
+                className="flex flex-wrap items-baseline justify-between gap-2"
+              >
+                <span className="min-w-0 text-[var(--ink)]">
+                  {requestTitle(row.request)}
+                  <span className="text-[var(--muted)]">
+                    {" "}
+                    · saldo {formatCOP(remainingForRequest(row.request))}
+                  </span>
+                </span>
+                <span className="tabular-nums font-medium">
+                  {formatCOP(row.amount)}
+                  <span className="ml-1.5 text-xs font-normal text-[var(--muted)]">
+                    {row.closes ? "salda" : "abono"}
+                  </span>
+                </span>
+              </li>
+            ))}
+          </ul>
+          {isAbono ? (
+            <p className="mt-2 text-xs text-[var(--muted)]">
+              Quedará un saldo de {formatCOP(groupRemaining - payNow)} en el
+              grupo.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {error ? (
+        <p className="md:col-span-12 rounded-lg bg-[var(--accent-soft)] px-3 py-2 text-sm text-[var(--danger)]">
+          {error}
+        </p>
+      ) : null}
+    </form>
+  );
+}
+
 function RejectForm({ requestId }: { requestId: string }) {
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -750,6 +1032,76 @@ function InvoiceDetailPanel({
   );
 }
 
+function formatDocType(type: string | null) {
+  if (!type) return "Doc";
+  return type.replaceAll("_", " ");
+}
+
+/** Nombre tras " · " en conceptos de nómina: `Nómina … · Chase Ochoa` */
+function employeeNameFromConcept(concept: string | null | undefined) {
+  if (!concept) return null;
+  const sep = concept.lastIndexOf(" · ");
+  if (sep < 0) return null;
+  const name = concept.slice(sep + 3).trim();
+  return name || null;
+}
+
+function payrollPeriodLabel(concept: string | null | undefined) {
+  if (!concept) return null;
+  if (!concept.startsWith("Nómina ") && !concept.startsWith("Nomina ")) {
+    return null;
+  }
+  const sep = concept.lastIndexOf(" · ");
+  const label = (sep >= 0 ? concept.slice(0, sep) : concept).trim();
+  return label || null;
+}
+
+function requestDocLabel(request: PaymentRequestRow) {
+  // Colillas usan el id de línea como document_number: no mostrar el UUID
+  if (request.document_type === "COLILLA") {
+    return payrollPeriodLabel(request.concept) ?? "Colilla de nómina";
+  }
+  if (!request.document_number) return null;
+  return `${formatDocType(request.document_type)} ${request.document_number}`;
+}
+
+function requestTitle(request: PaymentRequestRow) {
+  return requestDocLabel(request) ?? request.concept;
+}
+
+function latestRequestedAt(items: PaymentRequestRow[]) {
+  return items.reduce(
+    (max, r) => (r.requested_at > max ? r.requested_at : max),
+    "",
+  );
+}
+
+function payeeFromRequest(
+  request: PaymentRequestRow,
+  supplierMap: Map<string, string>,
+): { key: string; name: string; namedPayee: boolean } {
+  if (request.supplier_id) {
+    return {
+      key: `sup:${request.supplier_id}`,
+      name: supplierMap.get(request.supplier_id) ?? "Proveedor",
+      namedPayee: true,
+    };
+  }
+  const employee = employeeNameFromConcept(request.concept);
+  if (employee) {
+    return {
+      key: `person:${employee.toLowerCase()}`,
+      name: employee,
+      namedPayee: true,
+    };
+  }
+  return {
+    key: `solo:${request.id}`,
+    name: request.concept?.trim() || "Sin beneficiario",
+    namedPayee: false,
+  };
+}
+
 function RequestCard({
   request,
   supplierName,
@@ -759,6 +1111,7 @@ function RequestCard({
   canPay,
   canCorrectPurchaseInvoice,
   queue,
+  nested = false,
 }: {
   request: PaymentRequestRow;
   supplierName?: string;
@@ -768,6 +1121,8 @@ function RequestCard({
   canPay: boolean;
   canCorrectPurchaseInvoice: boolean;
   queue: QueueKey;
+  /** Dentro de un grupo de proveedor: no repetir el nombre arriba */
+  nested?: boolean;
 }) {
   const [pending, startTransition] = useTransition();
   const [payOpen, setPayOpen] = useState(false);
@@ -793,6 +1148,20 @@ function RequestCard({
     request.source === "FACTURA_PROVEEDOR" &&
     !["PAGADA", "ANULADA", "RECHAZADA"].includes(request.status) &&
     alreadyPaid <= 0.009;
+  const docLabel = requestDocLabel(request);
+  const title = docLabel ?? request.concept;
+  const showConceptUnderTitle =
+    Boolean(docLabel) &&
+    request.document_type !== "COLILLA" &&
+    request.concept.trim().length > 0 &&
+    request.concept.trim() !== title &&
+    !(request.document_number &&
+      request.concept.includes(request.document_number));
+  const showPriority =
+    request.priority === "CRITICA" || request.priority === "ALTA";
+  const showStatus =
+    queue === "history" ||
+    !["EN_COLA_PAGO", "APROBADA", "EN_REVISION"].includes(request.status);
 
   function runCorrectInvoice() {
     const doc =
@@ -824,123 +1193,53 @@ function RequestCard({
     });
   }
 
-  return (
-    <article
-      className={cn(
-        "rounded-xl border bg-[var(--surface)] p-4 text-[var(--ink)] shadow-[0_1px_0_rgba(18,18,18,0.03)] transition",
-        overdue ? "border-[var(--danger)]" : "border-[var(--line)]",
-      )}
-    >
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0 flex-1 space-y-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Badge tone={source.tone}>{source.label}</Badge>
-            <Badge tone={priorityTone(request.priority)}>
-              Prioridad {priorityLabel(request.priority)}
-            </Badge>
-            <Badge tone={statusTone(request.status)}>
-              {statusLabel(request.status)}
-            </Badge>
-            {hasPartialPayment ? <Badge tone="warn">Con abono</Badge> : null}
-            {overdue ? <Badge tone="danger">Vencida</Badge> : null}
-          </div>
-          <h3 className="font-medium leading-snug text-[var(--ink)]">
-            {request.concept}
-          </h3>
-          <dl className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-[var(--muted)]">
-            {supplierName ? (
-              <div>
-                <dt className="sr-only">Proveedor</dt>
-                <dd>{supplierName}</dd>
-              </div>
-            ) : null}
-            {request.document_number ? (
-              <div>
-                <dt className="sr-only">Documento</dt>
-                <dd>
-                  {request.document_type ?? "Doc"} {request.document_number}
-                </dd>
-              </div>
-            ) : null}
-            <div>
-              <dt className="sr-only">Solicitada</dt>
-              <dd>Solicitada {formatDateCO(request.requested_at)}</dd>
-            </div>
-            {request.due_date ? (
-              <div
-                className={
-                  overdue ? "font-medium text-[var(--danger)]" : undefined
-                }
-              >
-                <dt className="sr-only">Vence</dt>
-                <dd>Vence {formatDateCO(request.due_date)}</dd>
-              </div>
-            ) : null}
-          </dl>
-          {request.rejection_reason ? (
-            <p className="rounded-md bg-[var(--accent-soft)] px-2.5 py-1.5 text-sm text-[var(--danger)]">
-              Rechazo: {request.rejection_reason}
-            </p>
-          ) : null}
-          {request.paid_at ? (
-            <p className="flex flex-wrap items-center gap-2 text-sm text-[var(--muted)]">
-              <span>
-                Pagada {formatDateCO(request.paid_at)}
-                {request.payment_reference
-                  ? ` · ref. ${request.payment_reference}`
-                  : ""}
-              </span>
-              {request.payment_proof_document_id ? (
-                <button
-                  type="button"
-                  className="rounded-md border border-[var(--line)] px-2 py-0.5 text-xs text-[var(--ink)]"
-                  onClick={() => {
-                    void (async () => {
-                      const r = await getSignedDocumentUrlAction(
-                        request.payment_proof_document_id!,
-                      );
-                      if (r.ok && r.url) window.open(r.url, "_blank");
-                      else alert(r.error ?? "No se pudo abrir el comprobante");
-                    })();
-                  }}
-                >
-                  Ver comprobante
-                </button>
-              ) : null}
-            </p>
-          ) : null}
-        </div>
-        <div className="text-right">
-          <p className="font-display text-2xl font-semibold tracking-tight">
-            {formatCOP(hasPartialPayment ? remaining : request.amount)}
-          </p>
-          {hasPartialPayment ? (
-            <p className="mt-0.5 text-xs text-[var(--muted)]">
-              Saldo · total {formatCOP(request.amount)} · abonado{" "}
-              {formatCOP(alreadyPaid)}
-            </p>
-          ) : null}
-          {purchaseHref ? (
-            <Link
-              href={purchaseHref}
-              className="mt-1 inline-block text-xs text-[var(--accent)] underline"
-            >
-              {invoiceDetail || parsedNotes.purchaseRequestId
-                ? "Ir a la compra"
-                : "Ver origen"}
-            </Link>
-          ) : null}
-        </div>
-      </div>
-
-      {request.source === "FACTURA_PROVEEDOR" ? (
-        <InvoiceDetailPanel request={request} detail={invoiceDetail} />
-      ) : request.notes ? (
-        <p className="mt-3 text-sm text-[var(--muted)]">{request.notes}</p>
+  const amountBlock = (
+    <div className={cn("shrink-0 text-right", nested ? "min-w-[7.5rem]" : "")}>
+      <p
+        className={cn(
+          "font-display font-semibold tracking-tight tabular-nums",
+          nested ? "text-lg" : "text-2xl",
+        )}
+      >
+        {formatCOP(hasPartialPayment ? remaining : request.amount)}
+      </p>
+      {hasPartialPayment ? (
+        <p className="mt-0.5 text-[11px] text-[var(--muted)]">
+          de {formatCOP(request.amount)}
+        </p>
       ) : null}
+      {purchaseHref && !nested ? (
+        <Link
+          href={purchaseHref}
+          className="mt-1 inline-block text-xs text-[var(--muted)] underline decoration-[var(--line)] underline-offset-2 hover:text-[var(--accent)]"
+        >
+          {invoiceDetail || parsedNotes.purchaseRequestId
+            ? "Ir a la compra"
+            : "Ver origen"}
+        </Link>
+      ) : null}
+    </div>
+  );
 
+  const metaParts = [
+    source.label,
+    request.due_date
+      ? overdue
+        ? `Vencida ${formatDateCO(request.due_date)}`
+        : `Vence ${formatDateCO(request.due_date)}`
+      : null,
+    `Solicitada ${formatDateCO(request.requested_at)}`,
+  ].filter(Boolean);
+
+  const actions = (
+    <>
       {inReview && canApprove ? (
-        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-3">
+        <div
+          className={cn(
+            "flex flex-wrap items-center gap-2",
+            nested ? "mt-3" : "mt-4 border-t border-[var(--line)] pt-3",
+          )}
+        >
           <button
             type="button"
             disabled={pending}
@@ -991,7 +1290,12 @@ function RequestCard({
       ) : null}
 
       {inPayQueue ? (
-        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-3">
+        <div
+          className={cn(
+            "flex flex-wrap items-center gap-2",
+            nested ? "mt-3" : "mt-4 border-t border-[var(--line)] pt-3",
+          )}
+        >
           {canPay ? (
             !payOpen ? (
               <button
@@ -1029,6 +1333,16 @@ function RequestCard({
               Corregir factura
             </button>
           ) : null}
+          {purchaseHref && nested ? (
+            <Link
+              href={purchaseHref}
+              className="text-xs text-[var(--muted)] underline decoration-[var(--line)] underline-offset-2 hover:text-[var(--accent)]"
+            >
+              {invoiceDetail || parsedNotes.purchaseRequestId
+                ? "Ir a la compra"
+                : "Ver origen"}
+            </Link>
+          ) : null}
           {actionError ? (
             <p className="w-full text-sm text-[var(--danger)]">{actionError}</p>
           ) : null}
@@ -1036,7 +1350,11 @@ function RequestCard({
       ) : null}
 
       {!inReview && !inPayQueue && canCorrectThis ? (
-        <div className="mt-4 border-t border-[var(--line)] pt-3">
+        <div
+          className={cn(
+            nested ? "mt-3" : "mt-4 border-t border-[var(--line)] pt-3",
+          )}
+        >
           <button
             type="button"
             disabled={pending}
@@ -1050,7 +1368,385 @@ function RequestCard({
           ) : null}
         </div>
       ) : null}
+    </>
+  );
+
+  if (nested) {
+    return (
+      <article className="px-4 py-3.5 text-[var(--ink)]">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 className="truncate font-medium leading-snug">{title}</h4>
+              {overdue ? <Badge tone="danger">Vencida</Badge> : null}
+              {hasPartialPayment ? <Badge tone="warn">Abono</Badge> : null}
+              {showPriority ? (
+                <Badge tone={priorityTone(request.priority)}>
+                  {priorityLabel(request.priority)}
+                </Badge>
+              ) : null}
+            </div>
+            {showConceptUnderTitle ? (
+              <p className="truncate text-sm text-[var(--muted)]">
+                {request.concept}
+              </p>
+            ) : null}
+            <p
+              className={cn(
+                "text-xs text-[var(--muted)]",
+                overdue && "text-[var(--danger)]",
+              )}
+            >
+              {metaParts.join(" · ")}
+            </p>
+          </div>
+          {amountBlock}
+        </div>
+        {request.source === "FACTURA_PROVEEDOR" ? (
+          <InvoiceDetailPanel request={request} detail={invoiceDetail} />
+        ) : null}
+        {request.rejection_reason ? (
+          <p className="mt-2 rounded-md bg-[var(--accent-soft)] px-2.5 py-1.5 text-sm text-[var(--danger)]">
+            Rechazo: {request.rejection_reason}
+          </p>
+        ) : null}
+        {actions}
+      </article>
+    );
+  }
+
+  return (
+    <article className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-4 text-[var(--ink)] shadow-[0_1px_0_rgba(18,18,18,0.03)]">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0 flex-1 space-y-1.5">
+          {supplierName ? (
+            <h3 className="font-display text-lg font-semibold tracking-tight text-[var(--ink)]">
+              {supplierName}
+            </h3>
+          ) : (
+            <h3 className="font-display text-lg font-semibold tracking-tight text-[var(--ink)]">
+              {title}
+            </h3>
+          )}
+          <p className="text-sm text-[var(--muted)]">
+            {supplierName ? (
+              <>
+                <span className="text-[var(--ink)]/80">{title}</span>
+                {showConceptUnderTitle ? (
+                  <span> · {request.concept}</span>
+                ) : null}
+              </>
+            ) : showConceptUnderTitle ? (
+              request.concept
+            ) : null}
+          </p>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <p
+              className={cn(
+                "text-xs text-[var(--muted)]",
+                overdue && "text-[var(--danger)]",
+              )}
+            >
+              {metaParts.join(" · ")}
+            </p>
+            {overdue ? <Badge tone="danger">Vencida</Badge> : null}
+            {hasPartialPayment ? <Badge tone="warn">Con abono</Badge> : null}
+            {showPriority ? (
+              <Badge tone={priorityTone(request.priority)}>
+                {priorityLabel(request.priority)}
+              </Badge>
+            ) : null}
+            {showStatus ? (
+              <Badge tone={statusTone(request.status)}>
+                {statusLabel(request.status)}
+              </Badge>
+            ) : null}
+          </div>
+          {request.rejection_reason ? (
+            <p className="rounded-md bg-[var(--accent-soft)] px-2.5 py-1.5 text-sm text-[var(--danger)]">
+              Rechazo: {request.rejection_reason}
+            </p>
+          ) : null}
+          {request.paid_at ? (
+            <p className="flex flex-wrap items-center gap-2 text-sm text-[var(--muted)]">
+              <span>
+                Pagada {formatDateCO(request.paid_at)}
+                {request.payment_reference
+                  ? ` · ref. ${request.payment_reference}`
+                  : ""}
+              </span>
+              {request.payment_proof_document_id ? (
+                <button
+                  type="button"
+                  className="rounded-md border border-[var(--line)] px-2 py-0.5 text-xs text-[var(--ink)]"
+                  onClick={() => {
+                    void (async () => {
+                      const r = await getSignedDocumentUrlAction(
+                        request.payment_proof_document_id!,
+                      );
+                      if (r.ok && r.url) window.open(r.url, "_blank");
+                      else alert(r.error ?? "No se pudo abrir el comprobante");
+                    })();
+                  }}
+                >
+                  Ver comprobante
+                </button>
+              ) : null}
+            </p>
+          ) : null}
+        </div>
+        {amountBlock}
+      </div>
+
+      {request.source === "FACTURA_PROVEEDOR" ? (
+        <InvoiceDetailPanel request={request} detail={invoiceDetail} />
+      ) : request.notes ? (
+        <p className="mt-3 text-sm text-[var(--muted)]">{request.notes}</p>
+      ) : null}
+
+      {actions}
     </article>
+  );
+}
+
+type SupplierGroup = {
+  key: string;
+  supplierId: string | null;
+  name: string;
+  namedPayee: boolean;
+  items: PaymentRequestRow[];
+};
+
+function groupRequestsBySupplier(
+  items: PaymentRequestRow[],
+  supplierMap: Map<string, string>,
+): SupplierGroup[] {
+  const groups = new Map<string, SupplierGroup>();
+
+  for (const item of items) {
+    const payee = payeeFromRequest(item, supplierMap);
+    const existing = groups.get(payee.key);
+    if (existing) {
+      existing.items.push(item);
+      continue;
+    }
+    groups.set(payee.key, {
+      key: payee.key,
+      supplierId: item.supplier_id,
+      name: payee.name,
+      namedPayee: payee.namedPayee,
+      items: [item],
+    });
+  }
+
+  for (const group of groups.values()) {
+    // Vigentes primero (más recientes arriba); vencidos al final
+    group.items.sort((a, b) => {
+      const aOver = isOverdue(a.due_date, a.status) ? 1 : 0;
+      const bOver = isOverdue(b.due_date, b.status) ? 1 : 0;
+      if (aOver !== bOver) return aOver - bOver;
+      return b.requested_at.localeCompare(a.requested_at);
+    });
+  }
+
+  return [...groups.values()].sort((a, b) => {
+    const aAllOver = a.items.every((r) => isOverdue(r.due_date, r.status))
+      ? 1
+      : 0;
+    const bAllOver = b.items.every((r) => isOverdue(r.due_date, r.status))
+      ? 1
+      : 0;
+    if (aAllOver !== bAllOver) return aAllOver - bAllOver;
+    const byRecent = latestRequestedAt(b.items).localeCompare(
+      latestRequestedAt(a.items),
+    );
+    if (byRecent !== 0) return byRecent;
+    return a.name.localeCompare(b.name, "es");
+  });
+}
+
+function groupSourceSummary(items: PaymentRequestRow[]) {
+  const labels = new Map<string, number>();
+  for (const item of items) {
+    const label = sourceMeta(item.source, {
+      document_type: item.document_type,
+      concept: item.concept,
+    }).label;
+    labels.set(label, (labels.get(label) ?? 0) + 1);
+  }
+  return [...labels.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([label, count]) => (count > 1 ? `${label} ×${count}` : label));
+}
+
+function SupplierPaymentGroup({
+  group,
+  queue,
+  bankAccounts,
+  invoiceDetailByRequestId,
+  canApprove,
+  canPay,
+  canCorrectPurchaseInvoice,
+  defaultOpen,
+}: {
+  group: SupplierGroup;
+  queue: QueueKey;
+  bankAccounts: BankAccountOption[];
+  invoiceDetailByRequestId: Record<string, PaymentInvoiceDetail>;
+  canApprove: boolean;
+  canPay: boolean;
+  canCorrectPurchaseInvoice: boolean;
+  defaultOpen: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [payOpen, setPayOpen] = useState(false);
+  const count = group.items.length;
+  const overdueCount = group.items.filter((r) =>
+    isOverdue(r.due_date, r.status),
+  ).length;
+  const partialCount = group.items.filter((r) => {
+    const paid = Number(r.paid_amount || 0);
+    return paid > 0.009 && r.status !== "PAGADA";
+  }).length;
+  const total = group.items.reduce((acc, r) => {
+    const value = queue === "pay" ? remainingForRequest(r) : Number(r.amount || 0);
+    return acc.plus(money(value));
+  }, money(0));
+  const sources = groupSourceSummary(group.items);
+  const earliestDue = group.items
+    .map((r) => r.due_date)
+    .filter((d): d is string => Boolean(d))
+    .sort()[0];
+  const single = group.items[0];
+  const singleTitle =
+    count === 1 ? requestTitle(single) : null;
+  const groupPayable =
+    queue === "pay" &&
+    canPay &&
+    group.items.some(
+      (r) =>
+        (r.status === "EN_COLA_PAGO" || r.status === "APROBADA") &&
+        remainingForRequest(r) > 0.009,
+    );
+  const headerName = group.namedPayee
+    ? group.name
+    : (singleTitle ?? group.name);
+
+  const summaryParts = [
+    count === 1
+      ? group.namedPayee
+        ? singleTitle
+        : null
+      : `${count} pagos`,
+    sources.length > 0 ? sources.join(", ") : null,
+    earliestDue
+      ? overdueCount === count
+        ? count === 1
+          ? `Vencida ${formatDateCO(earliestDue)}`
+          : `Vencidas desde ${formatDateCO(earliestDue)}`
+        : `Vence ${formatDateCO(earliestDue)}`
+      : null,
+  ].filter(Boolean);
+
+  return (
+    <section className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-[0_1px_0_rgba(18,18,18,0.03)]">
+      <div className="flex items-center gap-2 px-4 py-3.5">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 items-center justify-between gap-4 text-left transition"
+        >
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-2">
+              <span
+                aria-hidden
+                className={cn(
+                  "inline-flex h-5 w-5 shrink-0 items-center justify-center text-xs text-[var(--muted)] transition-transform",
+                  open && "rotate-90",
+                )}
+              >
+                ▸
+              </span>
+              <h3 className="min-w-0 truncate font-display text-lg font-semibold tracking-tight text-[var(--ink)]">
+                {headerName}
+              </h3>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pl-7">
+              <p
+                className={cn(
+                  "truncate text-xs text-[var(--muted)]",
+                  overdueCount === count && "text-[var(--danger)]",
+                )}
+              >
+                {summaryParts.join(" · ")}
+              </p>
+              {overdueCount > 0 ? (
+                <Badge tone="danger">
+                  {overdueCount === count
+                    ? count === 1
+                      ? "Vencida"
+                      : "Vencidas"
+                    : `${overdueCount} vencidas`}
+                </Badge>
+              ) : null}
+              {partialCount > 0 ? (
+                <Badge tone="warn">
+                  {partialCount === 1
+                    ? "Con abono"
+                    : `${partialCount} con abono`}
+                </Badge>
+              ) : null}
+            </div>
+          </div>
+          <div className="shrink-0 text-right">
+            <p className="font-display text-2xl font-semibold tracking-tight tabular-nums">
+              {formatCOP(total)}
+            </p>
+            <p className="mt-0.5 text-xs text-[var(--muted)]">
+              {open ? "Ocultar" : count === 1 ? "Ver detalle" : "Ver pagos"}
+            </p>
+          </div>
+        </button>
+
+        {groupPayable ? (
+          <button
+            type="button"
+            className="shrink-0 rounded-lg bg-[var(--accent)] px-3 py-2 text-sm font-medium text-[var(--on-solid)] hover:bg-[var(--accent-hover)]"
+            onClick={() => setPayOpen((v) => !v)}
+          >
+            {payOpen ? "Cerrar" : "Pagar"}
+          </button>
+        ) : null}
+      </div>
+
+      {payOpen && groupPayable ? (
+        <GroupPayForm
+          requests={group.items}
+          bankAccounts={bankAccounts}
+          payeeName={headerName}
+        />
+      ) : null}
+
+      {open ? (
+        <div className="divide-y divide-[var(--line)] border-t border-[var(--line)] bg-[var(--surface-muted)]/35">
+          {group.items.map((r) => (
+            <RequestCard
+              key={r.id}
+              request={r}
+              supplierName={group.namedPayee ? group.name : undefined}
+              bankAccounts={bankAccounts}
+              invoiceDetail={invoiceDetailByRequestId[r.id]}
+              canApprove={canApprove}
+              canPay={canPay}
+              canCorrectPurchaseInvoice={canCorrectPurchaseInvoice}
+              queue={queue}
+              nested
+            />
+          ))}
+        </div>
+      ) : null}
+    </section>
   );
 }
 
@@ -1075,7 +1771,10 @@ export function PaymentRequestQueues({
   canPay: boolean;
   canCorrectPurchaseInvoice?: boolean;
 }) {
-  const supplierMap = new Map(suppliers.map((s) => [s.id, s.name]));
+  const supplierMap = useMemo(
+    () => new Map(suppliers.map((s) => [s.id, s.name])),
+    [suppliers],
+  );
   const defaultTab: QueueKey =
     review.length > 0 ? "review" : payQueue.length > 0 ? "pay" : "history";
   const [tab, setTab] = useState<QueueKey>(defaultTab);
@@ -1111,6 +1810,10 @@ export function PaymentRequestQueues({
       active.key === "pay" ? remainingForRequest(r) : Number(r.amount || 0);
     return acc.plus(money(value));
   }, money(0));
+  const grouped = useMemo(
+    () => groupRequestsBySupplier(active.items, supplierMap),
+    [active.items, supplierMap],
+  );
 
   return (
     <div className="space-y-4">
@@ -1155,7 +1858,12 @@ export function PaymentRequestQueues({
         <div className="flex flex-wrap items-end justify-between gap-2">
           <div>
             <h3 className="font-medium">{active.title}</h3>
-            <p className="text-sm text-[var(--muted)]">{active.hint}</p>
+            <p className="text-sm text-[var(--muted)]">
+              {active.hint}
+              {grouped.length > 0 && grouped.length !== active.items.length
+                ? ` · ${grouped.length} ${grouped.length === 1 ? "proveedor" : "proveedores"}`
+                : ""}
+            </p>
           </div>
           {active.items.length > 0 ? (
             <p className="text-sm text-[var(--muted)]">
@@ -1173,20 +1881,18 @@ export function PaymentRequestQueues({
             Sin solicitudes en esta cola.
           </p>
         ) : (
-          <div className="space-y-3">
-            {active.items.map((r) => (
-              <RequestCard
-                key={r.id}
-                request={r}
-                supplierName={
-                  r.supplier_id ? supplierMap.get(r.supplier_id) : undefined
-                }
+          <div className="space-y-2.5">
+            {grouped.map((group) => (
+              <SupplierPaymentGroup
+                key={`${active.key}:${group.key}`}
+                group={group}
+                queue={active.key}
                 bankAccounts={bankAccounts}
-                invoiceDetail={invoiceDetailByRequestId[r.id]}
+                invoiceDetailByRequestId={invoiceDetailByRequestId}
                 canApprove={canApprove}
                 canPay={canPay}
                 canCorrectPurchaseInvoice={canCorrectPurchaseInvoice}
-                queue={active.key}
+                defaultOpen={false}
               />
             ))}
           </div>
